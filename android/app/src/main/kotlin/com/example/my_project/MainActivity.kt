@@ -1,4 +1,4 @@
-package com.mycompany.fmc737
+package com.simulator.b737fmc
 
 import io.flutter.embedding.android.FlutterActivity
 
