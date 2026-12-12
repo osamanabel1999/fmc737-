@@ -7,6 +7,7 @@ import '/flutter_flow/flutter_flow_theme.dart';
 import 'flutter_flow/flutter_flow_util.dart';
 import 'flutter_flow/nav/nav.dart';
 import 'index.dart';
+import 'flutter_flow/revenue_cat_util.dart' as revenue_cat;
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -14,6 +15,12 @@ void main() async {
   usePathUrlStrategy();
 
   await FlutterFlowTheme.initialize();
+
+  await revenue_cat.initialize(
+    "appl_nXzhkeIEoAzFSdothrZDWkeqwyD",
+    "",
+    loadDataAfterLaunch: true,
+  );
 
   runApp(MyApp());
 }

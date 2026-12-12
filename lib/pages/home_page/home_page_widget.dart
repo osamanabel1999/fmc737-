@@ -66,6 +66,9 @@ class _HomePageWidgetState extends State<HomePageWidget> {
                     await launchURL(
                         'https://doc-hosting.flycricket.io/b737-fmc-privacy-policy/86283081-01aa-4ea9-b71a-0ee0df54aa2a/privacy');
                   },
+                  onContactUsTap: () async {
+                    await launchURL('https://discord.com/invite/3jJkuQeKaz ');
+                  },
                 ),
               ),
             ),

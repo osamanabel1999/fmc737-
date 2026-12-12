@@ -8,13 +8,16 @@ import 'package:flutter/material.dart' hide RepeatMode;
 
 import 'package:flutter/material.dart';
 
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/services.dart';
+import 'package:purchases_flutter/purchases_flutter.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 
-enum _DeckRoute { home, fmcTrainer, descentCalculator }
+enum _DeckRoute { home, fmcTrainer, descentCalculator, paywall }
 
 class B737FlightDeckSuite extends StatefulWidget {
   const B737FlightDeckSuite({
@@ -24,6 +27,7 @@ class B737FlightDeckSuite extends StatefulWidget {
     this.initialUrl,
     this.onTermsOfUseTap,
     this.onPrivacyPolicyTap,
+    this.onContactUsTap,
   });
 
   final double? width;
@@ -31,12 +35,20 @@ class B737FlightDeckSuite extends StatefulWidget {
   final String? initialUrl;
   final Future Function()? onTermsOfUseTap;
   final Future Function()? onPrivacyPolicyTap;
+  final Future Function()? onContactUsTap;
 
   @override
   State<B737FlightDeckSuite> createState() => _B737FlightDeckSuiteState();
 }
 
 class _B737FlightDeckSuiteState extends State<B737FlightDeckSuite> {
+  // RevenueCat Config (B737 FMC)
+  static const String _kAppleApiKey = 'appl_nXzhkeIEoAzFSdothrZDWkeqwyD';
+  static const String _kProEntitlementId = 'b737_fmc_pro';
+  static const String _kDefaultLifetimePackageId = r'$rc_lifetime';
+  static const String _kDirectProductId = 'com.captain.b737flightsuite';
+
+  // Design Palette
   static const Color _bgObsidian = Color(0xFF080B10);
   static const Color _surfaceCard = Color(0xFF101620);
   static const Color _surfaceElevated = Color(0xFF161F2D);
@@ -48,10 +60,27 @@ class _B737FlightDeckSuiteState extends State<B737FlightDeckSuite> {
   static const Color _textSecondary = Color(0xFF8B9BB4);
 
   _DeckRoute _currentRoute = _DeckRoute.home;
+  _DeckRoute? _pendingTargetRoute;
   WebViewController? _controller;
   String? _allowedHost;
   bool _isWebLoading = true;
   bool _hasWebError = false;
+
+  // RevenueCat State
+  bool _isPro = false;
+  bool _isLoadingOfferings = false;
+  bool _isPurchasing = false;
+  bool _isRestoring = false;
+  Package? _lifetimePackage;
+  StoreProduct? _directProduct;
+  String? _livePriceString;
+  String? _lastLoadError;
+
+  // Subtle Status Banner State
+  String? _toastMessage;
+  Color _toastAccent = const Color(0xFFFFFFFF);
+  IconData _toastIcon = Icons.info_outline_rounded;
+  Timer? _toastTimer;
 
   // VNAV Top of Descent Calculator State
   double _cruiseAlt = 36000;
@@ -63,8 +92,446 @@ class _B737FlightDeckSuiteState extends State<B737FlightDeckSuite> {
   void initState() {
     super.initState();
     _initWebViewController();
+    _initRevenueCatCheck();
   }
 
+  @override
+  void dispose() {
+    _toastTimer?.cancel();
+    super.dispose();
+  }
+
+  // ===========================================================================
+  // REVENUECAT BACKGROUND SYNC & ACTIONS
+  // ===========================================================================
+  Future<bool> _ensureConfigured() async {
+    if (kIsWeb) return false;
+    try {
+      final bool configured = await Purchases.isConfigured;
+      if (!configured) {
+        await Purchases.configure(
+          PurchasesConfiguration(_kAppleApiKey),
+        );
+      }
+      return true;
+    } catch (e) {
+      _lastLoadError = 'Config error: $e';
+      return false;
+    }
+  }
+
+  Future<void> _initRevenueCatCheck() async {
+    if (kIsWeb) return;
+    if (!await _ensureConfigured()) return;
+    await Future.wait([
+      _refreshEntitlementStatus(),
+      _loadLifetimeOffering(),
+    ]);
+  }
+
+  Future<bool> _refreshEntitlementStatus() async {
+    if (!await _ensureConfigured()) return _isPro;
+    try {
+      final CustomerInfo info = await Purchases.getCustomerInfo();
+      final bool hasPro =
+          info.entitlements.active.containsKey(_kProEntitlementId);
+      if (mounted) {
+        setState(() => _isPro = hasPro);
+      }
+      return hasPro;
+    } catch (_) {
+      return _isPro;
+    }
+  }
+
+  Future<void> _loadLifetimeOffering() async {
+    if (!await _ensureConfigured()) return;
+    if (mounted) {
+      setState(() {
+        _isLoadingOfferings = true;
+        _lastLoadError = null;
+      });
+    }
+    try {
+      // 1) Try RevenueCat Offerings (current -> default -> any)
+      final Offerings offerings = await Purchases.getOfferings();
+      final Offering? targetOffering = offerings.current ??
+          offerings.getOffering('default') ??
+          (offerings.all.values.isNotEmpty ? offerings.all.values.first : null);
+
+      if (targetOffering != null) {
+        final Package? pkg = targetOffering.lifetime ??
+            targetOffering.getPackage(_kDefaultLifetimePackageId) ??
+            (targetOffering.availablePackages.isNotEmpty
+                ? targetOffering.availablePackages.first
+                : null);
+
+        if (pkg != null && mounted) {
+          setState(() {
+            _lifetimePackage = pkg;
+            _livePriceString = pkg.storeProduct.priceString;
+            _lastLoadError = null;
+          });
+          return;
+        }
+      }
+
+      // 2) Direct Apple StoreKit Fallback (bypasses Offering config issues)
+      final List<StoreProduct> directProducts = await Purchases.getProducts(
+        [_kDirectProductId],
+        productCategory: ProductCategory.nonSubscription,
+      );
+
+      if (directProducts.isNotEmpty && mounted) {
+        setState(() {
+          _directProduct = directProducts.first;
+          _livePriceString = directProducts.first.priceString;
+          _lastLoadError = null;
+        });
+        return;
+      }
+
+      _lastLoadError = 'Apple returned 0 products for $_kDirectProductId';
+    } on PlatformException catch (e) {
+      _lastLoadError = 'RC [${e.code}]: ${e.message ?? e.details}';
+    } catch (e) {
+      _lastLoadError = 'Load error: $e';
+    } finally {
+      if (mounted) {
+        setState(() => _isLoadingOfferings = false);
+      }
+    }
+  }
+
+  Future<void> _handlePurchaseLifetime() async {
+    if (_isPurchasing || _isRestoring) return;
+
+    if (kIsWeb) {
+      _showToast('Purchases are available on iOS devices.');
+      return;
+    }
+
+    HapticFeedback.mediumImpact();
+    setState(() => _isPurchasing = true);
+
+    try {
+      if (_lifetimePackage == null && _directProduct == null) {
+        await _loadLifetimeOffering();
+      }
+
+      final Package? pkg = _lifetimePackage;
+      final StoreProduct? direct = _directProduct;
+
+      if (pkg == null && direct == null) {
+        if (mounted) {
+          _showToast(
+            _lastLoadError ??
+                'Unable to load product right now. Please try again.',
+            isError: true,
+          );
+        }
+        return;
+      }
+
+      if (pkg != null) {
+        await Purchases.purchasePackage(pkg);
+      } else {
+        await Purchases.purchaseStoreProduct(direct!);
+      }
+
+      final bool hasPro = await _refreshEntitlementStatus();
+
+      if (!mounted) return;
+
+      if (hasPro) {
+        HapticFeedback.heavyImpact();
+        final _DeckRoute destination = _pendingTargetRoute ?? _DeckRoute.home;
+        setState(() {
+          _isPro = true;
+          _pendingTargetRoute = null;
+          _currentRoute = destination;
+        });
+        _showToast(
+          'Lifetime Pro unlocked. Welcome aboard.',
+          isSuccess: true,
+        );
+      }
+    } on PlatformException catch (e) {
+      final PurchasesErrorCode code = PurchasesErrorHelper.getErrorCode(e);
+      if (code != PurchasesErrorCode.purchaseCancelledError && mounted) {
+        _showToast(
+          'Purchase error [${e.code}]: ${e.message ?? 'Please try again.'}',
+          isError: true,
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        _showToast(
+          'Error: $e',
+          isError: true,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isPurchasing = false);
+      }
+    }
+  }
+
+  Future<void> _handleRestorePurchases() async {
+    if (_isRestoring || _isPurchasing) return;
+
+    if (kIsWeb) {
+      _showToast('Restore is available on iOS devices.');
+      return;
+    }
+
+    HapticFeedback.lightImpact();
+    setState(() => _isRestoring = true);
+
+    try {
+      if (!await _ensureConfigured()) return;
+      final CustomerInfo info = await Purchases.restorePurchases();
+      final bool hasPro =
+          info.entitlements.active.containsKey(_kProEntitlementId);
+
+      if (!mounted) return;
+
+      if (hasPro) {
+        HapticFeedback.heavyImpact();
+        final _DeckRoute destination = _currentRoute == _DeckRoute.paywall
+            ? (_pendingTargetRoute ?? _DeckRoute.home)
+            : _currentRoute;
+        setState(() {
+          _isPro = true;
+          _pendingTargetRoute = null;
+          _currentRoute = destination;
+        });
+        _showToast(
+          'Purchase restored. Full access unlocked.',
+          isSuccess: true,
+        );
+      } else {
+        _showToast('No previous purchase found for this account.');
+      }
+    } catch (_) {
+      if (mounted) {
+        _showToast(
+          'Restore failed. Check your connection and try again.',
+          isError: true,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isRestoring = false);
+      }
+    }
+  }
+
+  void _showToast(
+    String message, {
+    bool isSuccess = false,
+    bool isError = false,
+  }) {
+    _toastTimer?.cancel();
+    if (!mounted) return;
+    setState(() {
+      _toastMessage = message;
+      _toastAccent = isSuccess
+          ? _accentEmerald
+          : isError
+              ? const Color(0xFFFF5252)
+              : const Color(0xFFD6E2F0);
+      _toastIcon = isSuccess
+          ? Icons.check_circle_outline_rounded
+          : isError
+              ? Icons.error_outline_rounded
+              : Icons.info_outline_rounded;
+    });
+    _toastTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) {
+        setState(() => _toastMessage = null);
+      }
+    });
+  }
+
+  // ===========================================================================
+  // NAVIGATION & GATING
+  // ===========================================================================
+  void _openPaywall({_DeckRoute? targetRoute}) {
+    if (targetRoute != null) {
+      _pendingTargetRoute = targetRoute;
+    }
+    if (_livePriceString == null && !_isLoadingOfferings && !kIsWeb) {
+      _loadLifetimeOffering();
+    }
+    setState(() {
+      _currentRoute = _DeckRoute.paywall;
+    });
+  }
+
+  Future<void> _handleFmcTrainerTap() async {
+    if (_isPro) {
+      setState(() => _currentRoute = _DeckRoute.fmcTrainer);
+      return;
+    }
+
+    if (_livePriceString == null && !_isLoadingOfferings && !kIsWeb) {
+      _loadLifetimeOffering();
+    }
+
+    HapticFeedback.lightImpact();
+    _pendingTargetRoute = _DeckRoute.fmcTrainer;
+    await _showUnlockPromptDialog();
+  }
+
+  Future<void> _showUnlockPromptDialog() async {
+    await showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: 'Unlock Pro',
+      barrierColor: const Color(0xB803060B),
+      transitionDuration: const Duration(milliseconds: 210),
+      pageBuilder: (dialogContext, anim1, anim2) {
+        return BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 360),
+                child: Material(
+                  color: Colors.transparent,
+                  child: Container(
+                    padding: const EdgeInsets.fromLTRB(24, 26, 24, 18),
+                    decoration: BoxDecoration(
+                      color: _surfaceCard,
+                      borderRadius: BorderRadius.circular(24),
+                      border: Border.all(
+                        color: _borderSubtle,
+                        width: 1,
+                      ),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Color(0x99000000),
+                          blurRadius: 32,
+                          offset: Offset(0, 14),
+                        ),
+                      ],
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Center(
+                          child: Container(
+                            width: 48,
+                            height: 48,
+                            decoration: BoxDecoration(
+                              color: _surfaceElevated,
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: _borderSubtle,
+                              ),
+                            ),
+                            child: const Icon(
+                              Icons.lock_outline_rounded,
+                              color: Colors.white,
+                              size: 22,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 18),
+                        const Text(
+                          'FMC / CDU Trainer',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: _textPrimary,
+                            fontSize: 19,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: -0.3,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        const Text(
+                          'Unlock the interactive Smiths B737-800 CDU keypad, scratchpad logic, and guided preflight & VNAV flows.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: _textSecondary,
+                            fontSize: 13.5,
+                            height: 1.45,
+                          ),
+                        ),
+                        const SizedBox(height: 22),
+                        SizedBox(
+                          height: 48,
+                          child: ElevatedButton(
+                            onPressed: () {
+                              Navigator.of(dialogContext).pop();
+                              _openPaywall(targetRoute: _DeckRoute.fmcTrainer);
+                            },
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.white,
+                              foregroundColor: _bgObsidian,
+                              elevation: 0,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(13),
+                              ),
+                            ),
+                            child: const Text(
+                              'Unlock Lifetime',
+                              style: TextStyle(
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: -0.1,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        TextButton(
+                          onPressed: () => Navigator.of(dialogContext).pop(),
+                          style: TextButton.styleFrom(
+                            foregroundColor: _textSecondary,
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                          ),
+                          child: const Text(
+                            'Not Now',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+      transitionBuilder: (ctx, anim, secondaryAnim, child) {
+        final curved = CurvedAnimation(
+          parent: anim,
+          curve: Curves.easeOutCubic,
+          reverseCurve: Curves.easeInCubic,
+        );
+        return FadeTransition(
+          opacity: curved,
+          child: ScaleTransition(
+            scale: Tween<double>(begin: 0.94, end: 1.0).animate(curved),
+            child: child,
+          ),
+        );
+      },
+    );
+  }
+
+  // ===========================================================================
+  // WEBVIEW INITIALIZATION & LOCK
+  // ===========================================================================
   void _initWebViewController() {
     if (kIsWeb || WebViewPlatform.instance == null) {
       _controller = null;
@@ -93,7 +560,7 @@ class _B737FlightDeckSuiteState extends State<B737FlightDeckSuite> {
 
     controller
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..setBackgroundColor(const Color(0xFF080B10))
+      ..setBackgroundColor(_bgObsidian)
       ..setNavigationDelegate(
         NavigationDelegate(
           onPageStarted: (_) {
@@ -123,7 +590,6 @@ class _B737FlightDeckSuiteState extends State<B737FlightDeckSuite> {
                 request.url.startsWith('data:')) {
               return NavigationDecision.navigate;
             }
-            // Prevent leaving the trainer to any external link
             return NavigationDecision.prevent;
           },
           onWebResourceError: (WebResourceError error) {
@@ -238,25 +704,485 @@ class _B737FlightDeckSuiteState extends State<B737FlightDeckSuite> {
     });
   }
 
+  // ===========================================================================
+  // BUILD ROOT
+  // ===========================================================================
   @override
   Widget build(BuildContext context) {
     return Container(
       width: widget.width ?? double.infinity,
       height: widget.height ?? double.infinity,
       color: _bgObsidian,
-      child: SafeArea(
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final isTablet = constraints.maxWidth >= 650;
-            switch (_currentRoute) {
-              case _DeckRoute.home:
-                return _buildHomeScreen(isTablet);
-              case _DeckRoute.fmcTrainer:
-                return _buildWebViewScreen();
-              case _DeckRoute.descentCalculator:
-                return _buildDescentCalculatorScreen(isTablet);
-            }
-          },
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: SafeArea(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final isTablet = constraints.maxWidth >= 650;
+                  return AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 200),
+                    switchInCurve: Curves.easeOutCubic,
+                    switchOutCurve: Curves.easeInCubic,
+                    child: _buildCurrentRoute(isTablet),
+                  );
+                },
+              ),
+            ),
+          ),
+          if (_toastMessage != null)
+            Positioned(
+              left: 20,
+              right: 20,
+              top: MediaQuery.of(context).padding.top + 12,
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 420),
+                  child: Material(
+                    color: Colors.transparent,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 11,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xF5101620),
+                        borderRadius: BorderRadius.circular(13),
+                        border: Border.all(
+                          color: _toastAccent.withAlpha(90),
+                          width: 1,
+                        ),
+                        boxShadow: const [
+                          BoxShadow(
+                            color: Color(0x66000000),
+                            blurRadius: 18,
+                            offset: Offset(0, 6),
+                          ),
+                        ],
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _toastIcon,
+                            color: _toastAccent,
+                            size: 18,
+                          ),
+                          const SizedBox(width: 10),
+                          Flexible(
+                            child: Text(
+                              _toastMessage!,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCurrentRoute(bool isTablet) {
+    switch (_currentRoute) {
+      case _DeckRoute.home:
+        return KeyedSubtree(
+          key: const ValueKey('b737_home'),
+          child: _buildHomeScreen(isTablet),
+        );
+      case _DeckRoute.fmcTrainer:
+        return KeyedSubtree(
+          key: const ValueKey('b737_fmc'),
+          child: _buildWebViewScreen(),
+        );
+      case _DeckRoute.descentCalculator:
+        return KeyedSubtree(
+          key: const ValueKey('b737_vnav'),
+          child: _buildDescentCalculatorScreen(isTablet),
+        );
+      case _DeckRoute.paywall:
+        return KeyedSubtree(
+          key: const ValueKey('b737_paywall'),
+          child: _buildPaywallScreen(isTablet),
+        );
+    }
+  }
+
+  // ===========================================================================
+  // CLEAN MINIMALIST PAYWALL SCREEN
+  // ===========================================================================
+  Widget _buildPaywallScreen(bool isTablet) {
+    return CustomScrollView(
+      physics: const ClampingScrollPhysics(),
+      slivers: [
+        SliverFillRemaining(
+          hasScrollBody: false,
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              isTablet ? 36 : 24,
+              12,
+              isTablet ? 36 : 24,
+              20,
+            ),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 440),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // Minimal Close Button
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        Material(
+                          color: Colors.transparent,
+                          child: InkWell(
+                            onTap: () => setState(
+                              () => _currentRoute = _DeckRoute.home,
+                            ),
+                            borderRadius: BorderRadius.circular(20),
+                            child: Container(
+                              width: 34,
+                              height: 34,
+                              decoration: BoxDecoration(
+                                color: _surfaceCard,
+                                shape: BoxShape.circle,
+                                border: Border.all(color: _borderSubtle),
+                              ),
+                              child: const Icon(
+                                Icons.close_rounded,
+                                color: _textSecondary,
+                                size: 18,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+
+                    const Spacer(flex: 2),
+
+                    // Clean App Mark & Headline
+                    Center(
+                      child: Container(
+                        width: 56,
+                        height: 56,
+                        decoration: BoxDecoration(
+                          color: _surfaceCard,
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(
+                            color: _borderSubtle,
+                            width: 1,
+                          ),
+                        ),
+                        child: const Icon(
+                          Icons.keyboard_alt_outlined,
+                          color: _textPrimary,
+                          size: 26,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 22),
+                    const Text(
+                      'B737 FMC Pro',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: _textPrimary,
+                        fontSize: 27,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.6,
+                        height: 1.15,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Pay once. Own it forever.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: _textSecondary,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+
+                    const SizedBox(height: 32),
+
+                    // 4 Concise B737 Features
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      child: Column(
+                        children: [
+                          _buildCleanFeatureLine(
+                            'Full Smiths B737-800 FMC / CDU keypad',
+                          ),
+                          const SizedBox(height: 15),
+                          _buildCleanFeatureLine(
+                            'Guided preflight, route & VNAV flows',
+                          ),
+                          const SizedBox(height: 15),
+                          _buildCleanFeatureLine(
+                            'Authentic scratchpad & EXEC flight logic',
+                          ),
+                          const SizedBox(height: 15),
+                          _buildCleanFeatureLine(
+                            'One-time payment — all future updates free',
+                          ),
+                        ],
+                      ),
+                    ),
+
+                    const Spacer(flex: 3),
+                    const SizedBox(height: 28),
+
+                    // Single Clean Lifetime Summary Strip
+                    InkWell(
+                      onTap: (_livePriceString == null &&
+                              !_isLoadingOfferings &&
+                              !kIsWeb)
+                          ? _loadLifetimeOffering
+                          : null,
+                      borderRadius: BorderRadius.circular(16),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 18,
+                          vertical: 16,
+                        ),
+                        decoration: BoxDecoration(
+                          color: _surfaceCard,
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(
+                            color: _borderSubtle,
+                            width: 1,
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            const Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'Lifetime Access',
+                                    style: TextStyle(
+                                      color: _textPrimary,
+                                      fontSize: 15.5,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: -0.2,
+                                    ),
+                                  ),
+                                  SizedBox(height: 3),
+                                  Text(
+                                    'One-time purchase • No subscription',
+                                    style: TextStyle(
+                                      color: _textSecondary,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            if (_isLoadingOfferings)
+                              const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  valueColor: AlwaysStoppedAnimation<Color>(
+                                    _textSecondary,
+                                  ),
+                                ),
+                              )
+                            else if (_livePriceString != null)
+                              Text(
+                                _livePriceString!,
+                                style: const TextStyle(
+                                  color: _textPrimary,
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: -0.3,
+                                ),
+                              )
+                            else
+                              const Text(
+                                'Once',
+                                style: TextStyle(
+                                  color: _textSecondary,
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+
+                    const SizedBox(height: 14),
+
+                    // Pure-White Primary CTA Button
+                    SizedBox(
+                      height: 54,
+                      child: ElevatedButton(
+                        onPressed:
+                            _isPurchasing ? null : _handlePurchaseLifetime,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.white,
+                          disabledBackgroundColor: const Color(0xCCFFFFFF),
+                          foregroundColor: _bgObsidian,
+                          elevation: 0,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(15),
+                          ),
+                        ),
+                        child: _isPurchasing
+                            ? const SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2.2,
+                                  valueColor: AlwaysStoppedAnimation<Color>(
+                                    _bgObsidian,
+                                  ),
+                                ),
+                              )
+                            : Text(
+                                _livePriceString != null
+                                    ? 'Unlock Lifetime • $_livePriceString'
+                                    : 'Unlock Lifetime',
+                                style: const TextStyle(
+                                  fontSize: 15.5,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: -0.2,
+                                ),
+                              ),
+                      ),
+                    ),
+
+                    const SizedBox(height: 18),
+
+                    // Quiet Minimal Footer Links
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 2,
+                      runSpacing: 4,
+                      children: [
+                        _buildPaywallFooterAction(
+                          label: _isRestoring
+                              ? 'Restoring...'
+                              : 'Restore Purchase',
+                          onTap: _isRestoring ? () {} : _handleRestorePurchases,
+                        ),
+                        _buildFooterDot(),
+                        _buildPaywallFooterAction(
+                          label: 'Privacy Policy',
+                          onTap: () async {
+                            await widget.onPrivacyPolicyTap?.call();
+                          },
+                        ),
+                        _buildFooterDot(),
+                        _buildPaywallFooterAction(
+                          label: 'Terms of Use',
+                          onTap: () async {
+                            await widget.onTermsOfUseTap?.call();
+                          },
+                        ),
+                        _buildFooterDot(),
+                        _buildPaywallFooterAction(
+                          label: 'Contact Us',
+                          onTap: () async {
+                            await widget.onContactUsTap?.call();
+                          },
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildCleanFeatureLine(String text) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        Container(
+          width: 22,
+          height: 22,
+          decoration: BoxDecoration(
+            color: _surfaceElevated,
+            shape: BoxShape.circle,
+            border: Border.all(
+              color: _borderSubtle,
+              width: 1,
+            ),
+          ),
+          child: const Icon(
+            Icons.check_rounded,
+            color: _textPrimary,
+            size: 13,
+          ),
+        ),
+        const SizedBox(width: 13),
+        Expanded(
+          child: Text(
+            text,
+            style: const TextStyle(
+              color: _textPrimary,
+              fontSize: 14.5,
+              fontWeight: FontWeight.w500,
+              height: 1.3,
+              letterSpacing: -0.1,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPaywallFooterAction({
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(6),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+        child: Text(
+          label,
+          style: const TextStyle(
+            color: _textSecondary,
+            fontSize: 11.5,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFooterDot() {
+    return const Padding(
+      padding: EdgeInsets.symmetric(horizontal: 2),
+      child: Text(
+        '•',
+        style: TextStyle(
+          color: _borderSubtle,
+          fontSize: 13,
+          fontWeight: FontWeight.bold,
         ),
       ),
     );
@@ -387,9 +1313,7 @@ class _B737FlightDeckSuiteState extends State<B737FlightDeckSuite> {
                         badge: 'INTERACTIVE BOX',
                         accentColor: _accentEmerald,
                         icon: Icons.keyboard_alt_outlined,
-                        onTap: () => setState(
-                          () => _currentRoute = _DeckRoute.fmcTrainer,
-                        ),
+                        onTap: _handleFmcTrainerTap,
                       ),
                     ),
                     const SizedBox(width: 18),
@@ -418,9 +1342,7 @@ class _B737FlightDeckSuiteState extends State<B737FlightDeckSuite> {
                       badge: 'INTERACTIVE BOX',
                       accentColor: _accentEmerald,
                       icon: Icons.keyboard_alt_outlined,
-                      onTap: () => setState(
-                        () => _currentRoute = _DeckRoute.fmcTrainer,
-                      ),
+                      onTap: _handleFmcTrainerTap,
                     ),
                     const SizedBox(height: 16),
                     _buildModuleLaunchCard(
@@ -473,9 +1395,10 @@ class _B737FlightDeckSuiteState extends State<B737FlightDeckSuite> {
 
               const SizedBox(height: 14),
 
-              // Legal Action Links (Terms of Use & Privacy Policy)
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
+              // Legal & Restore Links
+              Wrap(
+                alignment: WrapAlignment.center,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   TextButton(
                     onPressed: () async {
@@ -484,7 +1407,7 @@ class _B737FlightDeckSuiteState extends State<B737FlightDeckSuite> {
                     style: TextButton.styleFrom(
                       foregroundColor: _textSecondary,
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
+                        horizontal: 10,
                         vertical: 8,
                       ),
                     ),
@@ -498,15 +1421,7 @@ class _B737FlightDeckSuiteState extends State<B737FlightDeckSuite> {
                       ),
                     ),
                   ),
-                  Container(
-                    width: 4,
-                    height: 4,
-                    margin: const EdgeInsets.symmetric(horizontal: 6),
-                    decoration: const BoxDecoration(
-                      color: _borderSubtle,
-                      shape: BoxShape.circle,
-                    ),
-                  ),
+                  _buildFooterDot(),
                   TextButton(
                     onPressed: () async {
                       await widget.onPrivacyPolicyTap?.call();
@@ -514,7 +1429,7 @@ class _B737FlightDeckSuiteState extends State<B737FlightDeckSuite> {
                     style: TextButton.styleFrom(
                       foregroundColor: _textSecondary,
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
+                        horizontal: 10,
                         vertical: 8,
                       ),
                     ),
@@ -528,6 +1443,28 @@ class _B737FlightDeckSuiteState extends State<B737FlightDeckSuite> {
                       ),
                     ),
                   ),
+                  if (!_isPro) ...[
+                    _buildFooterDot(),
+                    TextButton(
+                      onPressed: _isRestoring ? null : _handleRestorePurchases,
+                      style: TextButton.styleFrom(
+                        foregroundColor: _textSecondary,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 8,
+                        ),
+                      ),
+                      child: Text(
+                        _isRestoring ? 'Restoring...' : 'Restore Purchase',
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          decoration: TextDecoration.underline,
+                          decorationColor: _textSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
               ),
 
@@ -902,7 +1839,7 @@ class _B737FlightDeckSuiteState extends State<B737FlightDeckSuite> {
   }
 
   // ===========================================================================
-  // TOP OF DESCENT (T/D) & VNAV CALCULATOR SCREEN
+  // TOP OF DESCENT (T/D) & VNAV CALCULATOR SCREEN (FREE TOOL)
   // ===========================================================================
   Widget _buildDescentCalculatorScreen(bool isTablet) {
     final double altToLose = math.max(0, _cruiseAlt - _targetAlt);
